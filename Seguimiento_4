@@ -1,0 +1,257 @@
+from machine import Pin, I2C, PWM
+import framebuf, time, urandom
+
+# ============================================================
+# CLASE SSD1306 BÁSICA CORREGIDA (orientación normal)
+# ============================================================
+class SSD1306:
+    def __init__(self, width, height, i2c, addr=0x3C):
+        self.width = width
+        self.height = height
+        self.i2c = i2c
+        self.addr = addr
+        self.buffer = bytearray(self.height * self.width // 8)
+        self.fb = framebuf.FrameBuffer(self.buffer, self.width, self.height, framebuf.MONO_VLSB)
+        self.init_display()
+
+    def write_cmd(self, cmd):
+        self.i2c.writeto(self.addr, bytearray([0x80, cmd]))
+
+    def init_display(self):
+        for cmd in (
+            0xAE,             # Display off
+            0x20, 0x00,       # Horizontal addressing
+            0x40,             # Start line
+            0xA0,             # <-- orientación corregida (no espejo)
+            0xC0,             # <-- orientación corregida (no invertida vertical)
+            0xA8, 0x3F,       # Multiplex ratio
+            0xD3, 0x00,       # Display offset
+            0xD5, 0x80,       # Display clock divide
+            0xD9, 0xF1,       # Pre-charge
+            0xDA, 0x12,       # COM pins
+            0xDB, 0x40,       # VCOM detect
+            0x8D, 0x14,       # Charge pump
+            0xAF):            # Display on
+            self.write_cmd(cmd)
+        self.fill(0)
+        self.show()
+
+    def show(self):
+        self.write_cmd(0x21)
+        self.write_cmd(0)
+        self.write_cmd(self.width - 1)
+        self.write_cmd(0x22)
+        self.write_cmd(0)
+        self.write_cmd(self.height // 8 - 1)
+        self.i2c.writeto(self.addr, b'\x40' + self.buffer)
+
+    def fill(self, c): self.fb.fill(c)
+    def text(self, s, x, y): self.fb.text(s, x, y)
+    def pixel(self, x, y, c): self.fb.pixel(x, y, c)
+    def blit(self, fbuf, x, y): self.fb.blit(fbuf, x, y)
+
+
+class SSD1306_I2C(SSD1306):
+    pass
+
+#HARDWARE
+
+i2c = I2C(0, scl=Pin(22), sda=Pin(21))
+oled = SSD1306_I2C(128, 64, i2c)
+
+btn_start = Pin(32, Pin.IN, Pin.PULL_UP)
+btn_up    = Pin(33, Pin.IN, Pin.PULL_UP)
+btn_down  = Pin(25, Pin.IN, Pin.PULL_UP)
+
+buzzer = PWM(Pin(26))
+buzzer.duty_u16(0)
+
+# SPRITES
+
+PLAYER = bytearray([
+    0b01100110,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b01111110,
+    0b00111100,
+    0b00011000,
+    0b00000000
+])
+fb_player = framebuf.FrameBuffer(PLAYER, 8, 8, framebuf.MONO_HLSB)
+
+OBSTACLE = bytearray([
+    0b00011000,
+    0b10011001,
+    0b01011010,
+    0b00111100,
+    0b11111111,
+    0b00111100,
+    0b01011010,
+    0b10011001
+])
+fb_obstacle = framebuf.FrameBuffer(OBSTACLE, 8, 8, framebuf.MONO_HLSB)
+
+# VARIABLES DEL JUEGO
+
+STATE_MENU = 0
+STATE_GAME = 1
+STATE_PAUSE = 2
+STATE_OVER = 3
+STATE_WIN = 4
+
+state = STATE_MENU
+player_y = 28
+score = 0
+obstacles = []
+speed = 2.0
+mode = 0
+game_start_time = 0
+game_duration = 60
+
+
+# EFECTOS DE SONIDO
+def beep(freq=1000, duration=100, duty=50000):
+    buzzer.freq(freq)
+    buzzer.duty_u16(duty)
+    time.sleep_ms(duration)
+    buzzer.duty_u16(0)
+
+def melody_start():
+    tune = [(784,150),(880,150),(988,150),(1046,300)]
+    for f,d in tune:
+        beep(f,d,60000)
+        time.sleep_ms(30)
+
+def melody_menu():
+    tune = [(659,80),(698,80),(784,100)]
+    for f,d in tune:
+        beep(f,d,60000)
+        time.sleep_ms(30)
+
+def melody_gameover():
+    tune = [(392,200),(370,200),(349,300),(330,400)]
+    for f,d in tune:
+        beep(f,d,60000)
+        time.sleep_ms(50)
+
+def melody_pause():
+    beep(523,80)
+    beep(659,80)
+
+def melody_win():
+    tune = [(523,150),(659,150),(784,150),(988,300),(1174,400)]
+    for f,d in tune:
+        beep(f,d,80000)
+        time.sleep_ms(50)
+
+# FUNCIONES DE JUEGO
+def draw_player():
+    oled.blit(fb_player, 10, int(player_y))
+
+def spawn_obstacle():
+    y = urandom.randint(0, 56)
+    obstacles.append([120.0, float(y)])
+
+def draw_obstacles():
+    for obs in obstacles:
+        oled.blit(fb_obstacle, int(obs[0]), int(obs[1]))
+
+def check_collision():
+    for obs in obstacles:
+        if (10 < obs[0] + 8 and 10 + 8 > obs[0] and
+            player_y < obs[1] + 8 and player_y + 8 > obs[1]):
+            return True
+    return False
+
+# LOOP PRINCIPAL
+last_spawn = time.ticks_ms()
+
+while True:
+    oled.fill(0)
+
+    # MENÚ
+    if state == STATE_MENU:
+        oled.text("EVASION TOTAL", 15, 0)
+        oled.text("> Basico" if mode == 0 else "  Basico", 20, 20)
+        oled.text("> Contrarreloj" if mode == 1 else "  Contrarreloj", 20, 35)
+        oled.text("> Extremo" if mode == 2 else "  Extremo", 20, 50)
+        oled.text("Start para jugar", 0, 56)
+
+        if not btn_up.value():
+            mode = (mode - 1) % 3
+            melody_menu()
+            time.sleep_ms(200)
+        if not btn_down.value():
+            mode = (mode + 1) % 3
+            melody_menu()
+            time.sleep_ms(200)
+        if not btn_start.value():
+            state = STATE_GAME
+            obstacles.clear()
+            score = 0
+            player_y = 28
+            speed = 2.0
+            game_start_time = time.ticks_ms()
+            melody_start()
+            time.sleep_ms(200)
+
+    # JUEGO
+    elif state == STATE_GAME:
+        if not btn_down.value() and player_y < 56:
+            player_y += 2
+            beep(1200, 20, 18000)
+
+        if time.ticks_diff(time.ticks_ms(), last_spawn) > 1500:
+            spawn_obstacle()
+            last_spawn = time.ticks_ms()
+
+        for obs in obstacles:
+            obs[0] -= speed
+        obstacles[:] = [o for o in obstacles if o[0] > -8]
+
+        draw_player()
+        draw_obstacles()
+
+        score += 1
+        oled.text("Score: {}".format(score), 0, 0)
+
+        if check_collision():
+            melody_gameover()
+            state = STATE_OVER
+
+        if not btn_start.value():
+            state = STATE_PAUSE
+            melody_pause()
+            time.sleep_ms(200)
+
+    # PAUSA
+    elif state == STATE_PAUSE:
+        oled.text("PAUSA", 50, 28)
+        if not btn_start.value():
+            state = STATE_GAME
+            melody_start()
+            time.sleep_ms(200)
+
+    # GAME OVER
+    elif state == STATE_OVER:
+        oled.text("GAME OVER", 30, 20)
+        oled.text("Score: {}".format(score), 30, 40)
+        oled.text("Start=Menu", 20, 56)
+        if not btn_start.value():
+            state = STATE_MENU
+            melody_menu()
+            time.sleep_ms(200)
+
+    # GANASTE
+    elif state == STATE_WIN:
+        oled.text("¡HAS GANADO!", 20, 20)
+        oled.text("Score: {}".format(score), 30, 40)
+        oled.text("Start=Menu", 20, 56)
+        if not btn_start.value():
+            state = STATE_MENU
+            melody_menu()
+            time.sleep_ms(200)
+
+    oled.show()
+    time.sleep_ms(50)
